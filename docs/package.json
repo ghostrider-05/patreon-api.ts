@@ -22,7 +22,7 @@
   "devDependencies": {
     "@shikijs/vitepress-twoslash": "^4.6.0",
     "@types/node": "^24.19.2",
-    "@vueuse/core": "^15.0.0",
+    "@vueuse/core": "^15.1.0",
     "msw": "^3.0.3",
     "typedoc": "^0.28.20",
     "typedoc-plugin-markdown": "^4.14.1",
