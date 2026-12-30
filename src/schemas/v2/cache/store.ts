@@ -1,5 +1,11 @@
 /* eslint-disable jsdoc/check-param-names */
 import { RequestMethod } from '../../../oauth/v2'
+import { WebhookPayload } from '../../../payloads/v2'
+import type {
+    GetNormalizedResponsePayload,
+    GetSimplifiedResponsePayload,
+} from '../../../payloads/v2/normalized/payload'
+import { PatreonWebhookTrigger } from '../../../webhooks/v2'
 
 import {
     type AttributeItem,
@@ -13,6 +19,8 @@ import type {
     WriteResourceType,
 } from '../modifiable'
 
+import { BasePatreonQuery, GetResponsePayload } from '../query'
+
 import type {
     Relationship,
     RelationshipFields,
@@ -24,11 +32,19 @@ import {
     RelationshipsUtils,
     type CacheStoreBinding,
     type CacheItem,
-} from './base'
+    type StringifiedRelationships,
+    matchRelationships,
+    toArray,
+} from './internals/relationships'
+
+import {
+    convertNormalizedResource,
+    type NormalizedCacheResource,
+} from './internals/normalized'
 
 import {
     type IfAsync,
-} from './promise'
+} from './internals/promise'
 
 import {
     CacheStoreShared,
@@ -72,7 +88,7 @@ export interface CacheStoreItem<T extends ItemType> extends CacheItem<T> {
     id: string
 }
 
-export interface CacheStoreOptions extends Omit<CacheStoreSharedOptions<{ type: ItemType; id: string }>, 'convert'> {
+export interface CacheStoreOptions extends Omit<CacheStoreSharedOptions<{ id: string; type: ItemType }>, 'convert'> {
     events?: NodeJS.EventEmitter<CacheStoreEventMap> | undefined
     requestSyncOptions?: {
         /**
@@ -106,7 +122,7 @@ interface CacheStoreItemInput extends Record<string, unknown> {
 }
 
 export class CacheStore<IsAsync extends boolean>
-    extends CacheStoreShared<IsAsync, CacheItem<ItemType>, CacheStoreItemInput> {
+    extends CacheStoreShared<IsAsync, CacheItem<ItemType>, { type: ItemType; id: string; }> {
     public override options: Required<Omit<CacheStoreOptions, 'events' | 'initial'>>
         & Pick<CacheStoreOptions, 'events'>
         & Required<Pick<CacheStoreSharedOptions<CacheStoreItemInput>, 'convert'>>
@@ -116,18 +132,15 @@ export class CacheStore<IsAsync extends boolean>
         binding?: CacheStoreBinding<IsAsync, CacheItem<ItemType>>,
         options?: CacheStoreOptions,
     ) {
-        const parentOptions: Required<CacheStoreSharedOptions<CacheStoreItemInput>> = {
-            patchUnknownItem: options?.patchUnknownItem ?? false,
-            convert: {
-                toKeyFromObject: (options) => options.type + '/' + options.id,
-                toKey: (type, id) => type + '/' + id,
-                fromKey: (key) => {
-                    const [type, id] = key.split('/')
-                    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-                    return { type: type! as ItemType, id: id! }
-                },
-            }
-        }
+        const parentOptions = CacheStore.createOptionsWithConverter<{ type: ItemType; id: string }>({
+            toKeyFromObject: (options) => options.type + '/' + options.id,
+            toKey: (type, id) => type + '/' + id,
+            fromKey: (key) => {
+                const [type, id] = key.split('/')
+                // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+                return { type: type! as ItemType, id: id! }
+            },
+        }, options)
 
         super(async, binding, parentOptions)
 
@@ -145,7 +158,7 @@ export class CacheStore<IsAsync extends boolean>
     // ---- binding methods ----
 
     public override put<T extends ItemType>(type: T, id: string, value: CacheItem<T>) {
-        return super.put(type, id, value)
+        return super.put(type, id, value, { metadata: value.relationships })
     }
 
     public override edit<T extends ItemType>(type: T, id: string, value: Partial<ItemMap[T]>) {
@@ -159,6 +172,14 @@ export class CacheStore<IsAsync extends boolean>
         return super.get(type, id) as IfAsync<IsAsync, CacheItem<T> | undefined>
     }
 
+    public override has<T extends ItemType>(type: T, id: string) {
+        return super.has(type, id) as IfAsync<IsAsync, boolean>
+    }
+
+    public override getWithMetadata<T extends ItemType>(type: T, id: string) {
+        return super.getWithMetadata(type, id) as IfAsync<IsAsync, { value: CacheItem<T>, metadata: object } | undefined>
+    }
+
     // @ts-expect-error Incorrect overwrite
     public override bulkPut<T extends ItemType>(items: CacheStoreItem<T>[]): IfAsync<IsAsync, void> {
         const keys = items.map(item => {
@@ -168,21 +189,27 @@ export class CacheStore<IsAsync extends boolean>
                 type,
                 id,
                 value,
+                options: {
+                    metadata: value.relationships,
+                }
             }
         })
 
         return super.bulkPut(keys)
     }
 
-    public override bulkGet<T extends ItemType> (items: {
+    // @ts-expect-error Incorrect overwrite
+    public override bulkGet<T extends ItemType> (keys: {
         type: T
         id: string
-    }[]): IfAsync<IsAsync, ({ key: string, value: CacheStoreItem<T> } | undefined)[]> {
-        return this.promise.consume(super.bulkGet(items), items => items.map(item => {
+    }[]): IfAsync<IsAsync, ({ key: string, value: CacheStoreItem<T>, type: T, id: string } | undefined)[]> {
+        return this.promise.consume(super.bulkGet(keys), items => items.map(item => {
             if (!item) return undefined
             const { type, id } = this.options.convert.fromKey(item.key)
             return {
                 key: item.key,
+                type,
+                id,
                 value: {
                     item: item.value.item,
                     relationships: item.value.relationships,
@@ -191,6 +218,8 @@ export class CacheStore<IsAsync extends boolean>
                 }
             }
         })) as IfAsync<IsAsync, ({
+            id: string
+            type: T
             key: string
             value: CacheStoreItem<T>
         } | undefined)[]>
@@ -201,39 +230,73 @@ export class CacheStore<IsAsync extends boolean>
     /**
      * List all resources (with certain relationships) of a resource type
      * If the binding has no list method implemented, an empty array is always returned.
-     * @param options The resources to list, optionally with required relationships to other resources/ types.
+     * @param resources The resources to list, optionally with required relationships to other resources/types.
      * @returns The matched ids + type combinations for the resources in the cache.
      */
-    public list(options: {
-        type: ItemType
-        relationships: { id: string | null; type: ItemType }[]
-    }[]): IfAsync<IsAsync, { id: string; type: ItemType }[]> {
+    // @ts-expect-error A different list implementation
+    public override list (
+        resources: {
+            type: ItemType
+            id?: string | string[]
+            relationships:
+                | { id?: string | string[] | null; type: ItemType }[]
+                | StringifiedRelationships<ItemType>
+        }[],
+    ): IfAsync<IsAsync, { id: string; type: ItemType }[]> {
         if (this.binding.list == undefined) return [] as IfAsync<IsAsync, []>
 
-        const uniqueTypes: ItemType[] = [...new Set(options.map(t => t.type))]
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-        const keys = this.promise.all(uniqueTypes.map(prefix => this.binding.list!({
+        const uniqueTypes: ItemType[] = [...new Set(resources.map(t => t.type))]
+        const keys = this.promise.all(uniqueTypes.map(prefix => super._listAll({
             prefix,
-            getMetadata: (item) => item.relationships,
-        })))
+        }, [], undefined, (...args) => super.list(...args))))
 
-        return this.promise.consume(keys, lists => {
-            return lists.flatMap(list => list.keys.filter(item => {
-                return options.some(option => {
-                    const isSameType = this.options.convert.fromKey(item.key).type === option.type
+        return this.promise.consume(keys, results => {
+            return results.flat(2).filter(result => {
+                return resources.some(option => {
+                    const relationships = result.metadata as StringifiedRelationships<ItemType>
+                    const isValidItem = option.type === result.type
+                        && (option.id ? toArray(option.id).includes(result.id) : true)
 
-                    return isSameType && option.relationships.every(rel => {
-                        const metadata = <Record<string, null | string | (null | string)[]>>item.metadata
-                        const relValue = metadata[rel.type]
-
-                        if (typeof rel.id === 'string' && !relValue) return false
-                        else if (relValue == null && rel.id == null) return true
-                        else return Array.isArray(relValue)
-                            ? relValue.includes(rel.id)
-                            : relValue === rel.id
-                    })
+                    return isValidItem && matchRelationships(
+                        { type: result.type, relationships },
+                        option.relationships,
+                    )
                 })
-            }).map(item => this.options.convert.fromKey(item.key)))
+            // eslint-disable-next-line @typescript-eslint/no-unused-vars
+            }).map(({ metadata, ...output}) => output)
+        })
+    }
+
+    /**
+     * List all resources (with certain relationships) of a resource type
+     * If the binding has no list method implemented, an empty array is always returned.
+     * @param resources The resources to list, optionally with required relationships to other resources/ types.
+     * @returns The matched ids + type with value combinations for the resources in the cache.
+     */
+    protected listWithValues (
+        resources: {
+            type: ItemType
+            id?: string | string[]
+            relationships:
+                | { id?: string | string[] | null; type: ItemType }[]
+                | StringifiedRelationships<ItemType>
+        }[],
+    ): IfAsync<IsAsync, { [T in ItemType]: { id: string; type: T; item: CacheItem<T> } }[ItemType][]> {
+        return this.promise.consume(this.list(resources), (results) => {
+            if (results.length === 0) return []
+
+            return this.promise.chain(this.bulkGet(results), items => {
+                return items.filter((item, index): item is NonNullable<typeof item> => {
+                    if (item == undefined) {
+                        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+                        const { type, id } = results[index]!
+                        this.options.events?.emit('missingItem', type, id)
+                        return false
+                    } else return true
+                }).map(({ value: { id, type, item, relationships } }) => ({ type, id, item: { item, relationships } }) as {
+                    [T in ItemType]: { id: string; type: T; item: CacheItem<T> }
+                }[ItemType])
+            })
         })
     }
 
@@ -314,7 +377,7 @@ export class CacheStore<IsAsync extends boolean>
 
     public getRelationships<T extends keyof ItemMap> (
         type: T,
-        relationships: CacheItem<T>['relationships'],
+        relationships: StringifiedRelationships<T>,
     ): IfAsync<IsAsync, Relationship<T, RelationshipFields<T>> & {
         items: {
             [R in RelationshipFields<R>]: {
@@ -326,37 +389,27 @@ export class CacheStore<IsAsync extends boolean>
     }> {
         const converted = RelationshipsUtils.parse(type, relationships)
 
-        return this.promise.consume(this.promise.all(converted.fields.flatMap(relation => {
+        const resources = converted.fields.flatMap(relation => {
             if (relationships[relation] == null) return []
-            const relationType = converted.map[relation]
 
-            const ids: string[] = Array.isArray(relationships[relation])
-                ? relationships[relation]
-                : [relationships[relation]]
-
-            return ids.map(id => {
-                return this.promise.consume(this.get(relationType, id), (item => {
-                    if (!item) {
-                        this.options.events?.emit('missingItem', relationType, id)
-                        return
-                    }
-
-                    return {
-                        id,
-                        type: relationType,
-                        item,
-                    }
-                }))
-            })
-        })), (items) => {
             return {
-                items: items.filter((n): n is NonNullable<typeof n> => n != undefined),
-                relationships: converted.relationships,
+                type: converted.map[relation],
+                id: relationships[relation],
+                relationships: [],
             }
         })
+
+        return this.promise.consume(this.listWithValues(resources), result => ({ items: result as {
+            [R in RelationshipFields<R>]: {
+                id: string
+                type: RelationshipFieldToFieldType<T, R>
+                item: CacheItem<RelationshipFieldToFieldType<T, R>>
+            }
+        }[RelationshipFields<T>][], relationships: converted.relationships }))
     }
 
     // ---- resource methods ----
+    // TODO: add methods for filtering on attribute
 
     public getResource<T extends ItemType> (type: T, id: string): IfAsync<IsAsync, {
         data: { attributes: Partial<ItemMap[T]> } & Relationship<T, RelationshipFields<T>>
@@ -378,6 +431,39 @@ export class CacheStore<IsAsync extends boolean>
                         relationships: relations.relationships,
                     },
                     included: relations.items,
+                }
+            })
+        })
+    }
+
+    public getResources<T extends ItemType> (items: { type: T, id: string }[]): IfAsync<IsAsync, {
+        data: ({ attributes: Partial<ItemMap[T]> } & Relationship<T, RelationshipFields<T>>)[]
+        included: {
+            [R in RelationshipFields<R>]: {
+                id: string
+                type: RelationshipFieldToFieldType<T, R>
+                item: CacheItem<RelationshipFieldToFieldType<T, R>>
+            }
+        }[RelationshipFields<T>][]
+    }> {
+        return this.promise.consume(this.bulkGet(items), (cacheItems) => {
+            const filteredItems = cacheItems.filter((item, index) => {
+                if (item == undefined && items[index] != undefined) {
+                    this.options.events?.emit('missingItem', items[index].type, items[index].id)
+                }
+                return item != undefined
+            })
+
+            return this.promise.chain(this.promise.all(filteredItems.map(item => {
+                return this.getRelationships(item.type, item.value.relationships)
+            })), (result) => {
+                return {
+                    data: result.map((item, index) => ({
+                        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+                        attributes: filteredItems[index]!.value.item,
+                        relationships: item.relationships,
+                    })),
+                    included: result.flatMap(item => item.items),
                 }
             })
         })
@@ -475,5 +561,74 @@ export class CacheStore<IsAsync extends boolean>
 
         // enable checking later again
         return this.syncResource(<never>{ ...(<object>request.body.data), id: path.id })
+    }
+
+    // eslint-disable-next-line jsdoc/require-returns
+    /**
+     * Sync a raw, normalized, or simplified response to the cache.
+     * @param payload The response data
+     */
+    public syncResponse<Query extends BasePatreonQuery> (
+        payload:
+            | GetResponsePayload<Query>
+            | GetNormalizedResponsePayload<Query>
+            | GetSimplifiedResponsePayload<Query>
+    ) {
+        if ('pagination' in payload) {
+            const resources = payload.data.flatMap(item => convertNormalizedResource(item as NormalizedCacheResource))
+            return this.promise.consume(this.promise.all(resources.map(item => this.syncResource(item))), () => {})
+        }
+
+        if (!('data' in payload)) {
+            const resources = convertNormalizedResource(payload as NormalizedCacheResource)
+            return this.promise.consume(this.promise.all(resources.map(item => this.syncResource(item))), () => {})
+        }
+
+        const rawPayload = payload as GetResponsePayload<Query>
+        const attributeItems = toArray(rawPayload.data)
+
+        return this.promise.consume(this.promise.all(
+            attributeItems.map(item => this.syncResource(item))
+        ), () => {
+            if ('included' in rawPayload && Array.isArray(rawPayload.included)) {
+                return this.promise.chain(this.promise.all(
+                    rawPayload.included.map(item => this.syncResource(item))
+                ), () => {})
+            }
+        })
+    }
+
+    // eslint-disable-next-line jsdoc/require-returns
+    /**
+     * Sync the request body to the cache, updating the resource with the changes. For the following triggers actions are done:
+     * - `*:delete`: delete the resource in the cache
+     * - `*:update`: updates the resource (attributes and relationships)
+     * - `*:create`/`*:publish`: creates the resource in the cache
+     * @param request The request data
+     * @param request.payload The request body from the webhook
+     * @param request.trigger The request trigger from the headers
+     * @throws {Error} when `request.payload.data.id` is `null`
+     * @throws {Error} when the request payload is `null` for non-`*:delete` triggers
+     * @throws {Error} when `options.requests.syncOptions.requireMockAttributes` is `true` and no mock attributes are generated.
+     */
+    public syncWebhook (
+        request: { payload: WebhookPayload, trigger: PatreonWebhookTrigger },
+    ): IfAsync<IsAsync, void> {
+        const methodMap: Record<string, RequestMethod> = {
+            'delete': RequestMethod.Delete,
+            'update': RequestMethod.Patch,
+            'create': RequestMethod.Post,
+            'publish': RequestMethod.Post,
+        }
+        const method = methodMap[request.trigger.split(':').at(-1) ?? 'invalid']
+        if (method == undefined) throw new Error('Invalid webhook trigger: ' + request.trigger)
+
+        const { id: resourceId, type: resourceType } = request.payload.data
+
+        return this.syncRequest(
+            // @ts-expect-error TODO: check if sync request works with webhook payload
+            { method, body: request.payload },
+            { id: resourceId, type: resourceType },
+        )
     }
 }

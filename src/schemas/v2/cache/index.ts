@@ -5,7 +5,7 @@ export type {
     CacheItem,
     CacheStoreBinding,
     CacheStoreConvertOptions,
-} from './base'
+} from './internals/relationships'
 
 export {
     CacheStoreShared,
