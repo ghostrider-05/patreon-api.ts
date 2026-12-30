@@ -1,6 +1,6 @@
 import type { Oauth2StoredToken } from '../../../oauth/v2'
 
-import type { CacheStoreBinding } from './base'
+import type { CacheStoreBinding } from './internals/relationships'
 
 import {
     CacheStoreShared,
